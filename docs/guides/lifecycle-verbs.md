@@ -78,7 +78,9 @@ Each verb is tagged with its lineage — **upstream** (inherited from
   restored exactly; contracted-history data is best-effort. A revert interrupted
   part-way through its inverses is resumed by running the same command again,
   `--expand-only` included: the inverses already started are undone, and the
-  whole set is applied again.
+  whole set is applied again. `--dry-run` previews that. Once `pgroll complete`
+  has begun contracting the inverses they cannot be undone: if it fails, fix
+  the cause and run `pgroll complete` again.
 
 - **`plan <dir> [--to X] [--json]`** — *(fork-only.)* The read-only convergence
   brain. It describes what it would take to bring a database to a target — an

@@ -10,6 +10,7 @@ import (
 
 	"github.com/xataio/pgroll/pkg/backfill"
 	"github.com/xataio/pgroll/pkg/migrations"
+	"github.com/xataio/pgroll/pkg/schema"
 	"github.com/xataio/pgroll/pkg/state"
 )
 
@@ -71,7 +72,7 @@ func (m *Roll) PlanRevertSealed(ctx context.Context, to string) (*SealedRevertPl
 		return nil, fmt.Errorf("the revert window is open (%d unsealed migration(s)); revert it first with a plain revert", len(unsealed))
 	}
 
-	return m.planSealedSegment(ctx, to, "")
+	return m.planSealedSegment(ctx, to, "", nil)
 }
 
 // PlanRevertSealedBelowWindow plans the sealed leg of a composed revert while
@@ -84,13 +85,36 @@ func (m *Roll) PlanRevertSealedBelowWindow(ctx context.Context, to, through stri
 	if through == "" {
 		return nil, fmt.Errorf("the sealed leg of a composed revert needs the window's lower boundary")
 	}
-	return m.planSealedSegment(ctx, to, through)
+	return m.planSealedSegment(ctx, to, through, nil)
+}
+
+// planResumedRevert plans the revert a re-run of an interrupted one carries
+// out once it has undone the inverses already started: the segment ends at the
+// newest migration that is not one of them, and the train starts from the
+// schema recorded when that migration was contracted.
+func (m *Roll) planResumedRevert(ctx context.Context, to string) (*SealedRevertPlan, error) {
+	history, err := m.state.SchemaHistoryWithInferred(ctx, m.schema)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read schema history: %w", err)
+	}
+	through := ""
+	for _, h := range history {
+		if h.Migration.RevertOf == "" {
+			through = h.Migration.Name
+		}
+	}
+	start, err := m.state.SchemaAfterMigration(ctx, m.schema, through)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read the snapshot of %q: %w", through, err)
+	}
+	return m.planSealedSegment(ctx, to, through, start)
 }
 
 // planSealedSegment computes the inverse plan for the sealed history segment
 // (to, through]; an empty `through` means the segment extends to the history
-// leaf.
-func (m *Roll) planSealedSegment(ctx context.Context, to, through string) (*SealedRevertPlan, error) {
+// leaf. start is the schema the inverse train will start from; nil when that
+// is the schema as it is now, or, with a `through`, not known yet.
+func (m *Roll) planSealedSegment(ctx context.Context, to, through string, start *schema.Schema) (*SealedRevertPlan, error) {
 	// Inferred rows are included here, unlike everywhere else: out-of-band DDL
 	// inside the segment is a real schema change that inversion cannot honestly
 	// undo, and the refusal below can only fire on a row it can see.
@@ -222,7 +246,13 @@ func (m *Roll) planSealedSegment(ctx context.Context, to, through string) (*Seal
 	}
 	inverses[len(inverses)-1].VersionSchema = boundaryMig.VersionSchemaName()
 
-	if err := m.validateInverses(ctx, inverses, through == ""); err != nil {
+	if start == nil && through == "" && !m.skipValidation {
+		start, err = m.state.ReadSchema(ctx, m.schema)
+		if err != nil {
+			return nil, fmt.Errorf("unable to read schema: %w", err)
+		}
+	}
+	if err := m.validateInverses(ctx, inverses, start); err != nil {
 		return nil, err
 	}
 
@@ -243,10 +273,10 @@ func (m *Roll) planSealedSegment(ctx context.Context, to, through string) (*Seal
 // would refuse, before any of it runs: a train that stops part-way leaves the
 // database between two deployments.
 //
-// startsNow says the train starts from the schema as it is now. A leg planned
-// beneath an open revert window does not, so only what needs no schema is
-// checked; RevertSealed plans again once the window is walked back.
-func (m *Roll) validateInverses(ctx context.Context, inverses []*migrations.Migration, startsNow bool) error {
+// start is the schema the train starts from. For a leg planned beneath an open
+// revert window it is nil, so only what needs no schema is checked;
+// RevertSealed plans again once the window is walked back.
+func (m *Roll) validateInverses(ctx context.Context, inverses []*migrations.Migration, start *schema.Schema) error {
 	for _, inv := range inverses {
 		if err := m.validateTarget(inv); err != nil {
 			return migrations.InverseNotStartableError{Name: inv.RevertOf, Err: err}
@@ -258,61 +288,114 @@ func (m *Roll) validateInverses(ctx context.Context, inverses []*migrations.Migr
 			return migrations.InverseNotStartableError{Name: inv.RevertOf, Err: err}
 		}
 	}
-	if m.skipValidation || !startsNow {
+	if m.skipValidation || start == nil {
 		return nil
 	}
+	return migrations.ValidateInverseTrain(ctx, inverses, start)
+}
 
-	current, err := m.state.ReadSchema(ctx, m.schema)
-	if err != nil {
-		return fmt.Errorf("unable to read schema: %w", err)
+// interruptedRevert is a sealed revert that left inverse migrations in
+// history.
+type interruptedRevert struct {
+	// boundary is the migration its inverses, once pruned, restore.
+	boundary string
+	// unsealed is the number of inverses still in their expand phase.
+	unsealed int
+	// contracting: its contraction began and did not finish. The version
+	// schema it reverts is gone, and inverses that already contracted cannot
+	// be undone, so finishing the contraction is the only way on.
+	contracting bool
+}
+
+// interruptedRevert returns the state an unfinished sealed revert left, or nil
+// when there is none.
+func (m *Roll) interruptedRevert(ctx context.Context) (*interruptedRevert, error) {
+	latest, err := m.state.LatestMigration(ctx, m.schema)
+	if err != nil || latest == nil {
+		return nil, err
 	}
-	return migrations.ValidateInverseTrain(ctx, inverses, current)
+	leaf, err := m.state.GetMigration(ctx, m.schema, *latest)
+	if err != nil {
+		return nil, err
+	}
+	if leaf.RevertOf == "" {
+		return nil, nil
+	}
+
+	unsealed, err := m.state.UnsealedMigrations(ctx, m.schema)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range unsealed {
+		if r.Migration.RevertOf == "" {
+			return nil, nil
+		}
+	}
+	deferred, err := m.state.DeferredCompletes(ctx, m.schema)
+	if err != nil {
+		return nil, fmt.Errorf("unable to query deferred completes: %w", err)
+	}
+	boundary, inverses, err := m.pendingRevertBoundary(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Contraction seals the inverses it is about to contract, so a sealed one
+	// beside work still to do means it began.
+	return &interruptedRevert{
+		boundary:    boundary,
+		unsealed:    len(unsealed),
+		contracting: len(unsealed) < inverses && len(unsealed)+len(deferred) > 0,
+	}, nil
+}
+
+// finishContracting finishes the contraction an interrupted revert began.
+func (m *Roll) finishContracting(ctx context.Context) error {
+	active, err := m.state.IsActiveMigrationPeriod(ctx, m.schema)
+	if err != nil {
+		return err
+	}
+	if active {
+		return m.Complete(ctx)
+	}
+	_, _, err = m.FinishContraction(ctx)
+	return err
 }
 
 // PendingSealedRevertResume reports whether the database is in one of the
 // intermediate states an interrupted sealed revert leaves behind, returning
-// a short operator-facing description of what resuming will do, or "" when
+// a short operator-facing description of what a re-run will do, or "" when
 // there is nothing to resume. The CLI checks this BEFORE planning a fresh
 // revert: PlanRevertSealed refuses exactly these states (open window, active
 // migration), so without the check the in-engine resume in RevertSealed
 // would be unreachable from the command line.
 func (m *Roll) PendingSealedRevertResume(ctx context.Context) (string, error) {
-	// A partially-applied inverse train: unsealed rows that are all
-	// engine-synthesized RevertOf rows.
-	unsealed, err := m.state.UnsealedMigrations(ctx, m.schema)
-	if err != nil {
+	pending, err := m.interruptedRevert(ctx)
+	if err != nil || pending == nil {
 		return "", err
 	}
-	if len(unsealed) > 0 {
-		for _, r := range unsealed {
-			if r.Migration.RevertOf == "" {
-				return "", nil
-			}
-		}
+	return pending.String(), nil
+}
+
+func (r *interruptedRevert) String() string {
+	switch {
+	case r.contracting:
+		return fmt.Sprintf(
+			"a sealed revert to %q stopped while contracting; its inverse migrations can no longer be "+
+				"undone, only finished", r.boundary,
+		)
+	case r.unsealed > 0:
 		return fmt.Sprintf(
 			"an interrupted sealed revert left %d partially-applied inverse migration(s); "+
 				"they will be rolled back losslessly and the revert re-run from the start",
-			len(unsealed),
-		), nil
-	}
-
-	// A fully-applied inverse train that was never pruned: the history leaf
-	// is a (sealed) inverse row.
-	latest, err := m.state.LatestMigration(ctx, m.schema)
-	if err != nil || latest == nil {
-		return "", err
-	}
-	leaf, err := m.state.GetMigration(ctx, m.schema, *latest)
-	if err != nil {
-		return "", err
-	}
-	if leaf.RevertOf != "" {
+			r.unsealed,
+		)
+	default:
 		return fmt.Sprintf(
-			"a previous sealed revert applied its inverse migrations (leaf %q) but was "+
-				"interrupted before pruning history; the prune will be completed", leaf.Name,
-		), nil
+			"a previous sealed revert to %q applied its inverse migrations but was "+
+				"interrupted before pruning history; the prune will be completed", r.boundary,
+		)
 	}
-	return "", nil
 }
 
 // RevertSealed executes a sealed-history revert: the synthesized inverse
@@ -331,8 +414,14 @@ func (m *Roll) PendingSealedRevertResume(ctx context.Context) (string, error) {
 //   - interrupted while the inverse train was applying: the partial inverse
 //     rows are unsealed (still in their expand phase), so they are walked
 //     back out with the standard window revert and the run restarts cleanly;
+//   - interrupted while contracting: inverses that already contracted cannot
+//     be undone, so the contraction is finished. WithExpandOnly refuses, since
+//     nothing is left to expand, and names the command that finishes it;
 //   - interrupted after the final inverse completed but before the prune:
 //     the leaf is a sealed inverse row, and the prune is finished.
+//
+// The last two finish the revert that was interrupted, so they refuse a `to`
+// other than its own.
 func (m *Roll) RevertSealed(ctx context.Context, to string, cfg *backfill.Config, opts ...SealedRevertOption) (*SealedRevertPlan, error) {
 	var o sealedRevertOptions
 	for _, opt := range opts {
@@ -342,34 +431,29 @@ func (m *Roll) RevertSealed(ctx context.Context, to string, cfg *backfill.Config
 	if err != nil {
 		return nil, err
 	}
-	// Resume: a partial inverse train from an interrupted run is unsealed
-	// (and only ever contains engine-synthesized RevertOf rows) — undo it
-	// and start over.
-	unsealed, err := m.state.UnsealedMigrations(ctx, m.schema)
+	pending, err := m.interruptedRevert(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if len(unsealed) > 0 {
-		allRevert := true
-		for _, r := range unsealed {
-			if r.Migration.RevertOf == "" {
-				allRevert = false
-				break
+	switch {
+	case pending == nil:
+	case pending.unsealed > 0 && !pending.contracting:
+		m.logger.Info("undoing a partially-applied inverse train from an interrupted sealed revert", "count", pending.unsealed)
+		if _, err := m.Revert(ctx); err != nil {
+			return nil, fmt.Errorf("unable to undo the partial inverse train: %w", err)
+		}
+	default:
+		if err := pending.refuse(to, o.expandOnly); err != nil {
+			return nil, err
+		}
+		if pending.contracting {
+			m.logger.Info("finishing the contraction of an interrupted sealed revert", "boundary", to)
+			if err := m.finishContracting(ctx); err != nil {
+				return nil, fmt.Errorf("unable to finish contracting the revert to %q; fix the cause and run "+
+					"`pgroll complete`: %w", to, err)
 			}
 		}
-		if allRevert {
-			m.logger.Info("undoing a partially-applied inverse train from an interrupted sealed revert", "count", len(unsealed))
-			if _, err := m.Revert(ctx); err != nil {
-				return nil, fmt.Errorf("unable to undo the partial inverse train: %w", err)
-			}
-		}
-	}
-
-	// Resume: a fully-completed inverse train that was never pruned.
-	if done, err := m.finishSealedRevert(ctx, to); err != nil {
-		return nil, err
-	} else if done != nil {
-		return done, nil
+		return m.finishSealedRevert(ctx, to)
 	}
 
 	plan, err := m.PlanRevertSealed(ctx, to)
@@ -428,6 +512,20 @@ func (m *Roll) RevertSealed(ctx context.Context, to string, cfg *backfill.Config
 	return plan, nil
 }
 
+// refuse returns why re-running a revert, bounded by `to`, cannot finish one
+// that got as far as contracting, or nil when it can.
+func (r *interruptedRevert) refuse(to string, expandOnly bool) error {
+	if to != r.boundary {
+		return fmt.Errorf("a revert to %q is unfinished and past undoing; run `pgroll complete` to finish it, "+
+			"then revert to %q", r.boundary, to)
+	}
+	if r.contracting && expandOnly {
+		return fmt.Errorf("the revert to %q has started contracting, so there is nothing left to expand; "+
+			"run `pgroll complete` to finish it", r.boundary)
+	}
+	return nil
+}
+
 // FinishPendingSealedRevert finishes a sealed revert whose inverse train has
 // fully applied but was never pruned — the history leaf is a sealed inverse
 // (RevertOf) row. This is the second half of a split (`revert --expand-only`)
@@ -448,14 +546,24 @@ func (m *Roll) FinishPendingSealedRevert(ctx context.Context) (*SealedRevertPlan
 	if leaf.RevertOf == "" {
 		return nil, nil
 	}
-
-	history, err := m.state.SchemaHistoryWithInferred(ctx, m.schema)
+	boundary, _, err := m.pendingRevertBoundary(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return m.finishSealedRevert(ctx, boundary)
+}
+
+// pendingRevertBoundary returns the migration beneath an unpruned inverse
+// train and the migrations it reverts (see FinishPendingSealedRevert), and the
+// number of inverses in the train.
+func (m *Roll) pendingRevertBoundary(ctx context.Context) (string, int, error) {
+	history, err := m.state.SchemaHistoryWithInferred(ctx, m.schema)
+	if err != nil {
+		return "", 0, err
+	}
 	floor, err := m.state.BaselineFloor(ctx, m.schema)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	reverted := make(map[string]bool)
 	boundary := ""
@@ -466,27 +574,23 @@ func (m *Roll) FinishPendingSealedRevert(ctx context.Context) (*SealedRevertPlan
 			break
 		}
 		raw := history[i].Migration
-		mig, err := migrations.ParseMigration(&raw)
-		if err != nil {
-			return nil, fmt.Errorf("unable to parse migration %q: %w", raw.Name, err)
-		}
-		if mig.RevertOf != "" {
-			reverted[mig.RevertOf] = true
+		if raw.RevertOf != "" {
+			reverted[raw.RevertOf] = true
 			continue
 		}
-		if reverted[mig.Name] {
+		if reverted[raw.Name] {
 			continue
 		}
-		boundary = mig.Name
+		boundary = raw.Name
 		break
 	}
 	if boundary == "" {
 		if floor == nil {
-			return nil, fmt.Errorf("cannot finish the pending revert: no boundary found beneath the inverse train")
+			return "", 0, fmt.Errorf("cannot finish the pending revert: no boundary found beneath the inverse train")
 		}
 		boundary = floor.Name
 	}
-	return m.finishSealedRevert(ctx, boundary)
+	return boundary, len(reverted), nil
 }
 
 // finishSealedRevert completes an interrupted run whose inverse train fully

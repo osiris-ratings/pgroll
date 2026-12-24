@@ -68,22 +68,6 @@ func revertCmd() *cobra.Command {
 			// or resuming anything. Honors the same bare / --steps / --to
 			// bounds — and the same flag validation — the real revert does.
 			if dryRun {
-				// An interrupted inversion revert leaves intermediate state the
-				// planners refuse; the real command would resume it. Surface
-				// that (read-only) instead of previewing a misleading plan
-				// against the half-applied history.
-				resume, err := m.PendingSealedRevertResume(ctx)
-				if err != nil {
-					return err
-				}
-				if resume != "" {
-					return fmt.Errorf(
-						"an interrupted revert is pending and cannot be previewed cleanly: %s — "+
-							"re-run the same `pgroll revert --to <boundary>`, with --expand-only if it had it, "+
-							"to resume it (without --dry-run)", resume,
-					)
-				}
-
 				if expandOnly && toMigration != "" {
 					// --expand-only only applies to an inversion (contracted)
 					// revert; reject the window-only combination up front, as
@@ -209,6 +193,11 @@ func printRevertPreview(view *roll.RevertView, out io.Writer) {
 		fmt.Fprintln(out, pterm.FgGray.Sprint("    Nothing to revert."))
 		fmt.Fprintln(out)
 		return
+	}
+
+	if view.Resumes != "" {
+		pterm.Warning.WithWriter(out).Printfln("This resumes an interrupted revert: %s.", view.Resumes)
+		fmt.Fprintln(out)
 	}
 
 	kind := "in-flight (lossless)"
