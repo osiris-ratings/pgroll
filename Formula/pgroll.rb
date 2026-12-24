@@ -6,21 +6,21 @@ require_relative "custom_download_strategy"
 class Pgroll < Formula
   desc "Postgres zero-downtime migrations made easy"
   homepage "https://github.com/osiris-ratings/pgroll"
-  version "0.16.2-baselayer.28"
+  version "0.16.2-baselayer.29"
   license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.intel?
-      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.28/pgroll_0.16.2-baselayer.28_darwin_amd64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "4fa5141e6b2b87690955ddf0ad69d543bd8c1587c9af798481cb9125ad33d0f9"
+      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.29/pgroll_0.16.2-baselayer.29_darwin_amd64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
+      sha256 "9fd1445a77e1e412cc89c488f0befce01012b86cad8c26fce630d5c8d463dcf8"
 
       define_method(:install) do
         bin.install "pgroll"
       end
     end
     if Hardware::CPU.arm?
-      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.28/pgroll_0.16.2-baselayer.28_darwin_arm64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "f5c508e0ed55b58a3c5a5729d0b7d6c9c7434473940ce1bbd5031745a03251bc"
+      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.29/pgroll_0.16.2-baselayer.29_darwin_arm64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
+      sha256 "b5fdd6f004360127ae51966fd91bedbe887ce07ac78a4705661f176bd04643a7"
 
       define_method(:install) do
         bin.install "pgroll"
@@ -30,15 +30,15 @@ class Pgroll < Formula
 
   on_linux do
     if Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
-      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.28/pgroll_0.16.2-baselayer.28_linux_amd64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "deae6600c394749b651907bb917c78a2cb728f4e17d3a3751758dd8a3572e6e5"
+      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.29/pgroll_0.16.2-baselayer.29_linux_amd64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
+      sha256 "e82ad5ae54dc599e86cfd4e575f8e27ab92f5611e85bea1303b02fb3c06692bc"
       define_method(:install) do
         bin.install "pgroll"
       end
     end
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.28/pgroll_0.16.2-baselayer.28_linux_arm64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "b951045c1cb5bb632d85fa10505890b959f311e96bacfac0c56c1609452dfe02"
+      url "https://github.com/osiris-ratings/pgroll/releases/download/v0.16.2-baselayer.29/pgroll_0.16.2-baselayer.29_linux_arm64.tar.gz", using: GitHubPrivateRepositoryReleaseDownloadStrategy
+      sha256 "b621f2d02e29b525ef6037ab2fa08cfa2ed3e0bf41e5be2fbb1f7eae4442c089"
       define_method(:install) do
         bin.install "pgroll"
       end
