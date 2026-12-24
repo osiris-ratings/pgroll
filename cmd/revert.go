@@ -79,7 +79,8 @@ func revertCmd() *cobra.Command {
 				if resume != "" {
 					return fmt.Errorf(
 						"an interrupted revert is pending and cannot be previewed cleanly: %s — "+
-							"re-run `pgroll revert --to <boundary>` to resume it (without --dry-run)", resume,
+							"re-run the same `pgroll revert --to <boundary>`, with --expand-only if it had it, "+
+							"to resume it (without --dry-run)", resume,
 					)
 				}
 
@@ -118,7 +119,7 @@ func revertCmd() *cobra.Command {
 			// Resume an interrupted inversion revert before planning anything
 			// new — the intermediate states it leaves behind are refused by
 			// the planners.
-			resumed, err := maybeResumeSealedRevert(ctx, m, toMigration, yes)
+			resumed, err := maybeResumeSealedRevert(ctx, m, toMigration, yes, expandOnly)
 			if err != nil || resumed {
 				return err
 			}
@@ -290,8 +291,10 @@ func runWindowRevert(ctx context.Context, m *roll.Roll, targets []roll.RevertTar
 }
 
 // maybeResumeSealedRevert finishes an interrupted inversion revert if one is
-// pending, reporting whether it handled the invocation.
-func maybeResumeSealedRevert(ctx context.Context, m *roll.Roll, to string, yes bool) (bool, error) {
+// pending, reporting whether it handled the invocation. expandOnly applies to
+// the resumed revert as it would to a new one: without it the resumed run
+// contracts, dropping the version schema apps are still pinned to.
+func maybeResumeSealedRevert(ctx context.Context, m *roll.Roll, to string, yes, expandOnly bool) (bool, error) {
 	resume, err := m.PendingSealedRevertResume(ctx)
 	if err != nil {
 		return false, err
@@ -300,7 +303,7 @@ func maybeResumeSealedRevert(ctx context.Context, m *roll.Roll, to string, yes b
 		return false, nil
 	}
 	if to == "" {
-		return true, fmt.Errorf("%s — re-run with --to <boundary> to resume it (or `pgroll complete` to finish a fully-applied one)", resume)
+		return true, fmt.Errorf("%s — re-run with --to <boundary> (and --expand-only, if the interrupted revert had it) to resume it (or `pgroll complete` to finish a fully-applied one)", resume)
 	}
 	pterm.Warning.Printfln("Resuming an interrupted revert: %s.", resume)
 	if !yes {
@@ -310,13 +313,28 @@ func maybeResumeSealedRevert(ctx context.Context, m *roll.Roll, to string, yes b
 		}
 	}
 	sp, _ := pterm.DefaultSpinner.WithText("Resuming revert...").Start()
-	result, err := m.RevertSealed(ctx, to, nil)
+	var opts []roll.SealedRevertOption
+	if expandOnly {
+		opts = append(opts, roll.WithExpandOnly())
+	}
+	result, err := m.RevertSealed(ctx, to, nil, opts...)
 	if err != nil {
 		sp.Fail(fmt.Sprintf("Failed to resume: %s", err))
 		return true, err
 	}
 	if result == nil {
 		sp.Success("Nothing to revert.")
+		return true, nil
+	}
+	// An interrupted revert that only had its prune left is finished either
+	// way; otherwise --expand-only leaves the last inverse active.
+	expanded, err := m.State().IsActiveMigrationPeriod(ctx, m.Schema())
+	if err != nil {
+		sp.Fail(fmt.Sprintf("Failed to read the state of the resumed revert: %s", err))
+		return true, err
+	}
+	if expanded {
+		reportExpandedRevert(sp, m, result)
 		return true, nil
 	}
 	sp.Success(fmt.Sprintf("Reverted %d migration(s)", len(result.Targets)))
@@ -328,6 +346,14 @@ func maybeResumeSealedRevert(ctx context.Context, m *roll.Roll, to string, yes b
 			roll.VersionedSchemaName(m.Schema(), result.BoundaryVersionSchema))
 	}
 	return true, nil
+}
+
+// reportExpandedRevert tells the operator what an --expand-only revert left
+// for them to do.
+func reportExpandedRevert(sp *pterm.SpinnerPrinter, m *roll.Roll, result *roll.SealedRevertPlan) {
+	sp.Success(fmt.Sprintf("Applied the inverse train for %d migration(s); final inverse left active", len(result.Targets)))
+	fmt.Printf("\nRestored schema available: %s\n", roll.VersionedSchemaName(m.Schema(), result.BoundaryVersionSchema))
+	fmt.Println("Repin applications to it, then run `pgroll complete` to contract and finish the revert.")
 }
 
 // runSealedRevert drives an inversion revert of contracted history down to
@@ -442,9 +468,7 @@ func runSealedRevert(ctx context.Context, m *roll.Roll, to string, yes, expandOn
 		return nil
 	}
 	if expandOnly {
-		sp.Success(fmt.Sprintf("Applied the inverse train for %d migration(s); final inverse left active", len(result.Targets)))
-		fmt.Printf("\nRestored schema available: %s\n", restoreTo)
-		fmt.Println("Repin applications to it, then run `pgroll complete` to contract and finish the revert.")
+		reportExpandedRevert(sp, m, result)
 		return nil
 	}
 	sp.Success(fmt.Sprintf("Reverted %d contracted migration(s)", len(result.Targets)))

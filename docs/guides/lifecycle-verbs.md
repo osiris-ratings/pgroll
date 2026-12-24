@@ -75,7 +75,10 @@ Each verb is tagged with its lineage — **upstream** (inherited from
   deployment has been contracted it switches to inversion — synthesized inverse
   migrations run *forward* through the normal engine and are then pruned from
   history (`Roll.RevertSealed`, `pkg/roll/revert_sealed.go`). Schema shape is
-  restored exactly; contracted-history data is best-effort.
+  restored exactly; contracted-history data is best-effort. A revert interrupted
+  part-way through its inverses is resumed by running the same command again,
+  `--expand-only` included: the inverses already started are undone, and the
+  whole set is applied again.
 
 - **`plan <dir> [--to X] [--json]`** — *(fork-only.)* The read-only convergence
   brain. It describes what it would take to bring a database to a target — an

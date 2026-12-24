@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pgroll revert` of a migration whose name fits only without `revert_`.**
+  The inverse of a contracted migration is named `revert_<name>`, and its
+  version schema was refused when `<schema>_revert_<name>` passed 63 bytes (a
+  name of 50 bytes or more in `public`). The refusal came when that inverse
+  started, after earlier ones had. Such an inverse now keeps its name and
+  records a shortened `version_schema`: the longest prefix that fits, plus a
+  hash of the whole name.
+- **A revert is refused before it starts, not part-way.** Planning an
+  inversion revert, `--dry-run` included, now runs the checks each inverse
+  will meet when it starts: name length, `--target`, reversibility, and
+  validation against the schema as the earlier inverses will leave it. That
+  last check stops at the first inverse whose effects cannot be replayed in
+  memory, and does not run in the preview while a deployment is still in
+  flight above the contracted history. `pgroll plan` reports a refusal as
+  `inverse unavailable`.
+- **Resuming an interrupted `revert --expand-only` stays expand-only.** The
+  resumed run ignored the flag and contracted, dropping the version schema
+  apps were still pinned to. Re-running the interrupted command now undoes
+  the inverses already started, which is lossless, and applies the whole
+  train again. This is also the way out for a database a previous build left
+  part-way on a name that was too long.
+
 ## [0.16.2-baselayer.28] - 2026-11-23
 
 ### Changed
