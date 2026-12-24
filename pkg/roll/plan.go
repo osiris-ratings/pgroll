@@ -87,6 +87,9 @@ type RevertView struct {
 	// WouldDropSchemas are the version schemas the revert (and its contraction)
 	// drops — the set to guard application pins against.
 	WouldDropSchemas []string `json:"would_drop_schemas"`
+	// Resumes says what the revert does before anything else when it re-runs an
+	// interrupted one; empty otherwise. Only `revert --dry-run` sets it.
+	Resumes string `json:"resumes,omitempty"`
 }
 
 // BlockedView lists database migrations that stand in the way of convergence
@@ -403,10 +406,22 @@ func (m *Roll) fillRevertLeg(ctx context.Context, res *PlanResult, to string, ca
 // selection: bare / --steps walk the in-flight window; --to composes the
 // window and sealed legs down to the named target exactly as `revert --to`
 // would.
+//
+// Over an interrupted sealed revert it previews the re-run while the inverses
+// already started can still be undone. Past that a re-run reverts nothing new,
+// so the preview is an error saying what it does instead.
 func (m *Roll) PreviewRevert(ctx context.Context, opts ...RevertOption) (*RevertView, error) {
 	var o revertOptions
 	for _, opt := range opts {
 		opt(&o)
+	}
+
+	pending, err := m.interruptedRevert(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if pending != nil {
+		return m.previewResumedRevert(ctx, pending, o.to)
 	}
 
 	if o.to != "" {
@@ -422,6 +437,35 @@ func (m *Roll) PreviewRevert(ctx context.Context, opts ...RevertOption) (*Revert
 		return nil, err
 	}
 	return m.windowView(ctx, plan, nil)
+}
+
+// previewResumedRevert previews re-running an interrupted sealed revert.
+func (m *Roll) previewResumedRevert(ctx context.Context, pending *interruptedRevert, to string) (*RevertView, error) {
+	if to == "" {
+		return nil, fmt.Errorf("%s; name the migration to revert to with --to", pending)
+	}
+	to, err := m.revertBoundary(ctx, to)
+	if err != nil {
+		return nil, err
+	}
+	if pending.contracting || pending.unsealed == 0 {
+		if err := pending.refuse(to, false); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("there is no revert left to preview: %s. Finish it with `pgroll complete`, or "+
+			"by re-running the revert without --dry-run and --expand-only", pending)
+	}
+
+	sealed, err := m.planResumedRevert(ctx, to)
+	if err != nil {
+		return nil, err
+	}
+	view, err := m.sealedRevertView(ctx, nil, sealed, to, nil)
+	if err != nil {
+		return nil, err
+	}
+	view.Resumes = pending.String()
+	return view, nil
 }
 
 // previewRevertTo previews a revert down to (and keeping) `to`, composing the
@@ -511,7 +555,12 @@ func (m *Roll) composedRevertView(ctx context.Context, to string, versionSchemaB
 	if err != nil {
 		return nil, err
 	}
+	return m.sealedRevertView(ctx, windowTargets, sealed, to, versionSchemaByName)
+}
 
+// sealedRevertView builds the RevertView of a planned window leg and the
+// sealed leg beneath it; either may be empty.
+func (m *Roll) sealedRevertView(ctx context.Context, windowTargets []RevertTarget, sealed *SealedRevertPlan, to string, versionSchemaByName map[string]string) (*RevertView, error) {
 	view := &RevertView{
 		Migrations:         make([]string, 0, len(windowTargets)),
 		WouldDropSchemas:   make([]string, 0, len(windowTargets)),
@@ -527,6 +576,7 @@ func (m *Roll) composedRevertView(ctx context.Context, to string, versionSchemaB
 		// resolve them from history. Built lazily so callers that never reach
 		// the sealed leg (a bare window revert to `to`) pay no history read.
 		if versionSchemaByName == nil {
+			var err error
 			versionSchemaByName, err = m.versionSchemasByName(ctx)
 			if err != nil {
 				return nil, err

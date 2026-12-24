@@ -145,6 +145,9 @@ func InvertSegment(ctx context.Context, migs []*Migration, base *schema.Schema) 
 		})
 	}
 
+	if err := settleDroppedTables(base.Name, inverses); err != nil {
+		return nil, err
+	}
 	return inverses, nil
 }
 

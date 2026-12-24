@@ -25,6 +25,10 @@ func (o *OpDropTable) Start(ctx context.Context, l Logger, conn db.DB, s *schema
 
 	s.RemoveTable(o.Name)
 
+	if o.OnComplete {
+		return nil, nil
+	}
+
 	// Soft-delete the table in order that a create table operation in the same
 	// migration can create a table with the same name
 	dbActions := []DBAction{
@@ -36,6 +40,11 @@ func (o *OpDropTable) Start(ctx context.Context, l Logger, conn db.DB, s *schema
 func (o *OpDropTable) Complete(l Logger, conn db.DB, s *schema.Schema) ([]DBAction, error) {
 	l.LogOperationComplete(o)
 	scope := s.MigrationScope
+
+	if o.OnComplete {
+		s.RemoveTable(o.Name)
+		return []DBAction{NewDropTableAction(conn, o.Name)}, nil
+	}
 
 	s.RemoveTable(DeletionName(scope, o.Name))
 
@@ -52,6 +61,10 @@ func (o *OpDropTable) Rollback(l Logger, conn db.DB, s *schema.Schema) ([]DBActi
 	// Mark the table as no longer deleted so that it is visible to preceding
 	// Rollbacks in the same migration
 	s.UnRemoveTable(o.Name)
+
+	if o.OnComplete {
+		return nil, nil
+	}
 
 	// Rename the table back to its original name from its soft-deleted name
 	table := s.GetTable(o.Name)

@@ -302,6 +302,24 @@ func (e InverseNotStartableError) Error() string {
 
 func (e InverseNotStartableError) Unwrap() error { return e.Err }
 
+// InverseOnReplacedTableError is returned when planning a revert finds an
+// inverse that would run at Complete against a table by a name that another
+// inverse has by then given to a different table.
+type InverseOnReplacedTableError struct {
+	Name       string // the migration being reverted
+	Table      string // the name both tables go by
+	ReplacedBy string // the migration whose inverse recreates the other table
+}
+
+func (e InverseOnReplacedTableError) Error() string {
+	return fmt.Sprintf(
+		"migration %q cannot be inverted together with %q: the inverse of the first changes table %q when "+
+			"the revert completes, and by then the inverse of the second has recreated a different table "+
+			"under that name; revert to %q instead, or revert this segment manually",
+		e.Name, e.ReplacedBy, e.Table, e.ReplacedBy,
+	)
+}
+
 type MultiColumnConstraintsNotSupportedError struct {
 	Table      string
 	Constraint string

@@ -721,6 +721,11 @@
         "name": {
           "description": "Name of the table",
           "type": "string"
+        },
+        "onComplete": {
+          "description": "The table keeps its name until the complete step drops it (rather than being renamed on start)",
+          "type": "boolean",
+          "default": false
         }
       },
       "required": ["name"],

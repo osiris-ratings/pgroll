@@ -425,6 +425,10 @@ type OpDropMultiColumnConstraint struct {
 type OpDropTable struct {
 	// Name of the table
 	Name string `json:"name"`
+
+	// The table keeps its name until the complete step drops it (rather than being
+	// renamed on start)
+	OnComplete bool `json:"onComplete,omitempty"`
 }
 
 // Raw SQL operation

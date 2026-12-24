@@ -21,6 +21,24 @@ drop_table:
 
 The table is not visible in the new version of the schema created when the migration is started, but remains visible to the old version of the schema. The table is dropped on migration completion.
 
+By default the table is renamed when the migration is started, so that a later operation can create a table with the same name. Raw SQL and triggers that still refer to the table by its name fail from then on. Set `onComplete` to `true` to keep the table's name until the migration is completed. No operation can then create a table with that name before completion.
+
+<YamlJsonTabs>
+```yaml
+drop_table:
+  name: name of table to drop
+  onComplete: true
+```
+```json
+{
+  "drop_table": {
+    "name": "name of table to drop",
+    "onComplete": true
+  }
+}
+```
+</YamlJsonTabs>
+
 ## Examples
 
 ### Drop a table

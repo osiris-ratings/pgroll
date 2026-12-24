@@ -26,21 +26,21 @@ func TestValidateInversesRefusesWhatStartWould(t *testing.T) {
 
 	t.Run("a startable inverse passes", func(t *testing.T) {
 		m := &Roll{schema: "public", requireReversible: true}
-		require.NoError(t, m.validateInverses(context.Background(), []*migrations.Migration{inverse()}, false))
+		require.NoError(t, m.validateInverses(context.Background(), []*migrations.Migration{inverse()}, nil))
 	})
 
 	t.Run("a version schema name over the limit", func(t *testing.T) {
 		m := &Roll{schema: "public"}
 		inv := inverse()
 		inv.VersionSchema = strings.Repeat("x", 57)
-		err := m.validateInverses(context.Background(), []*migrations.Migration{inverse(), inv}, false)
+		err := m.validateInverses(context.Background(), []*migrations.Migration{inverse(), inv}, nil)
 		require.ErrorAs(t, err, &migrations.VersionSchemaNameTooLongError{})
 		assert.Equal(t, "inverse unavailable", classifyBlockedReason(err))
 	})
 
 	t.Run("a target the inverse does not declare", func(t *testing.T) {
 		m := &Roll{schema: "public", target: "app"}
-		err := m.validateInverses(context.Background(), []*migrations.Migration{inverse()}, false)
+		err := m.validateInverses(context.Background(), []*migrations.Migration{inverse()}, nil)
 		require.ErrorIs(t, err, ErrTargetRequired)
 	})
 }

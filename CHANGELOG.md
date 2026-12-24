@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pgroll revert` of contracted migrations that created a table and then
+  changed it.** The inverse of the `create_table` renamed the table away when
+  it started, but the inverses before it still used its name:
+  - `pgroll complete` failed, on every retry, with `relation "..." does not
+    exist` for raw SQL and `table "..." does not exist` for a typed operation;
+  - after `--expand-only`, every INSERT and UPDATE of the table by apps on the
+    reverted version failed when a reverted migration had added a column to
+    it.
+
+  The table now keeps its name until the revert completes.
+- **Raw SQL that would only change constraints, nullability or defaults of a
+  table the revert drops is left out.** Putting back a narrower CHECK failed on
+  rows the reverted version had been right to write.
+- **A revert is refused in planning when it replaces a table it also changes.**
+  Where a reverted migration dropped a table and created another under its
+  name, the inverses of later changes would have reached the wrong one. The
+  refusal names both migrations and the target that works.
+- **Re-running a revert whose `pgroll complete` failed no longer reports
+  success.** It undid the last inverse, removed the others from history with
+  their work not done, and left the oldest migration applied. It now finishes
+  the contraction, or, with `--expand-only`, refuses and says to run `pgroll
+  complete`. A revert to a different target than the unfinished one is refused.
+
+### Added
+
+- **`revert --dry-run` previews resuming an interrupted revert**, checks
+  included, instead of refusing. `--json` carries what the resume does first in
+  `resumes`. Once the interrupted revert has begun to contract there is nothing
+  to preview, and the error says how to finish it.
+- **`onComplete` on `drop_table`** keeps the table's name until the migration
+  completes. Reverts use it for the tables they drop.
+
 ## [0.16.2-baselayer.29] - 2026-12-24
 
 ### Fixed
