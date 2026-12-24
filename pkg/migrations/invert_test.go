@@ -5,7 +5,9 @@ package migrations
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/oapi-codegen/nullable"
 	"github.com/stretchr/testify/assert"
@@ -648,4 +650,81 @@ func TestRevertOfSurvivesHistoryRoundTrip(t *testing.T) {
 	parsed, err := ParseMigration(&raw)
 	require.NoError(t, err)
 	assert.Equal(t, "01_drop_email", parsed.RevertOf)
+}
+
+func TestInverseVersionSchema(t *testing.T) {
+	t.Parallel()
+
+	inverseOf := func(length int) string { return "revert_" + strings.Repeat("n", length) }
+
+	tests := map[string]struct {
+		schema  string
+		inverse string
+		fits    bool
+	}{
+		"49-byte name in public":         {"public", inverseOf(49), true},
+		"50-byte name in public":         {"public", inverseOf(50), false},
+		"56-byte name in public":         {"public", inverseOf(56), false},
+		"name longer than an identifier": {"public", inverseOf(200), false},
+		"42-byte name in a 13-byte one":  {"reporting_etl", inverseOf(42), true},
+		"43-byte name in a 13-byte one":  {"reporting_etl", inverseOf(43), false},
+		"multi-byte name":                {"public", "revert_" + strings.Repeat("é", 28), false},
+		"multi-byte name, other offset":  {"public", "revert_n" + strings.Repeat("é", 27), false},
+		"no room for a stem":             {strings.Repeat("s", 54), inverseOf(8), false},
+		"room for part of the hash only": {strings.Repeat("s", 58), inverseOf(4), false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := InverseVersionSchema(tt.schema, tt.inverse)
+			if tt.fits {
+				assert.Empty(t, got, "a name that fits needs no version schema")
+				assert.LessOrEqual(t, len(tt.schema+"_"+tt.inverse), MaxIdentifierLength)
+				return
+			}
+			assert.NotEmpty(t, got)
+			assert.LessOrEqual(t, len(tt.schema+"_"+got), MaxIdentifierLength)
+			assert.True(t, utf8.ValidString(got), "%q", got)
+			assert.Equal(t, got, InverseVersionSchema(tt.schema, tt.inverse), "must be stable")
+		})
+	}
+
+	t.Run("a shortened name keeps its readable part", func(t *testing.T) {
+		assert.Equal(t, "revert_20261223100370_watchlist_searches_additi_8c9248c3",
+			InverseVersionSchema("public", "revert_20261223100370_watchlist_searches_additional_names"))
+	})
+
+	t.Run("names sharing a prefix stay distinct", func(t *testing.T) {
+		a := InverseVersionSchema("public", "revert_20261223100370_watchlist_searches_additional_names")
+		b := InverseVersionSchema("public", "revert_20261223100370_watchlist_searches_additional_batches")
+		assert.NotEqual(t, a, b)
+	})
+}
+
+// An inverse can depend on something the in-memory replay does not record:
+// the index the first inverse builds. That must not be taken for a refusal.
+func TestValidateInverseTrainStopsWhereTheReplayIsInexact(t *testing.T) {
+	t.Parallel()
+
+	users := &schema.Schema{Name: "public", Tables: map[string]*schema.Table{
+		"users": {Name: "users", Columns: map[string]*schema.Column{"id": {Name: "id", Type: "integer"}}},
+	}}
+	dropIndex := &Migration{
+		Name: "revert_01", RevertOf: "01",
+		Operations: Operations{&OpDropIndex{Name: "idx_users_id"}},
+	}
+	createIndex := &Migration{
+		Name: "revert_02", RevertOf: "02",
+		Operations: Operations{&OpCreateIndex{
+			Name: "idx_users_id", Table: "users", Columns: []IndexField{{Column: "id"}},
+		}},
+	}
+
+	ctx := context.Background()
+	require.NoError(t, ValidateInverseTrain(ctx, []*Migration{createIndex, dropIndex}, users))
+
+	err := ValidateInverseTrain(ctx, []*Migration{dropIndex}, users)
+	var refusal InverseNotStartableError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, "01", refusal.Name)
+	require.ErrorAs(t, err, &IndexDoesNotExistError{})
 }

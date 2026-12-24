@@ -215,6 +215,17 @@ func (m *Roll) planSealedSegment(ctx context.Context, to, through string) (*Seal
 		return nil, err
 	}
 
+	// The last inverse projects the schema the revert restores. The others
+	// are recorded in history but project nothing.
+	for _, inv := range inverses {
+		inv.VersionSchema = migrations.InverseVersionSchema(m.schema, inv.Name)
+	}
+	inverses[len(inverses)-1].VersionSchema = boundaryMig.VersionSchemaName()
+
+	if err := m.validateInverses(ctx, inverses, through == ""); err != nil {
+		return nil, err
+	}
+
 	// Reverse targets to newest-first for display symmetry with RevertPlan.
 	for i, j := 0, len(targets)-1; i < j; i, j = i+1, j-1 {
 		targets[i], targets[j] = targets[j], targets[i]
@@ -226,6 +237,36 @@ func (m *Roll) planSealedSegment(ctx context.Context, to, through string) (*Seal
 		BoundaryVersionSchema: boundaryMig.VersionSchemaName(),
 		Inverses:              inverses,
 	}, nil
+}
+
+// validateInverses refuses an inverse train holding a migration that Start
+// would refuse, before any of it runs: a train that stops part-way leaves the
+// database between two deployments.
+//
+// startsNow says the train starts from the schema as it is now. A leg planned
+// beneath an open revert window does not, so only what needs no schema is
+// checked; RevertSealed plans again once the window is walked back.
+func (m *Roll) validateInverses(ctx context.Context, inverses []*migrations.Migration, startsNow bool) error {
+	for _, inv := range inverses {
+		if err := m.validateTarget(inv); err != nil {
+			return migrations.InverseNotStartableError{Name: inv.RevertOf, Err: err}
+		}
+		if m.skipValidation {
+			continue
+		}
+		if err := m.validateStatic(inv); err != nil {
+			return migrations.InverseNotStartableError{Name: inv.RevertOf, Err: err}
+		}
+	}
+	if m.skipValidation || !startsNow {
+		return nil
+	}
+
+	current, err := m.state.ReadSchema(ctx, m.schema)
+	if err != nil {
+		return fmt.Errorf("unable to read schema: %w", err)
+	}
+	return migrations.ValidateInverseTrain(ctx, inverses, current)
 }
 
 // PendingSealedRevertResume reports whether the database is in one of the
@@ -286,7 +327,7 @@ func (m *Roll) PendingSealedRevertResume(ctx context.Context) (string, error) {
 // repin to it, and a subsequent `pgroll complete` contracts the inverses and
 // finishes the prune (see FinishPendingSealedRevert).
 //
-// Crash recovery:
+// Crash recovery, by re-running with the same options:
 //   - interrupted while the inverse train was applying: the partial inverse
 //     rows are unsealed (still in their expand phase), so they are walked
 //     back out with the standard window revert and the run restarts cleanly;
@@ -350,9 +391,7 @@ func (m *Roll) RevertSealed(ctx context.Context, to string, cfg *backfill.Config
 	//
 	// The revisions pin the current schema or the restored one, which the
 	// last inverse projects, so the inverse train's triggers key on that.
-	last := plan.Inverses[len(plan.Inverses)-1]
-	last.VersionSchema = plan.BoundaryVersionSchema
-	target := WithTrainTarget(last)
+	target := WithTrainTarget(plan.Inverses[len(plan.Inverses)-1])
 	for i, inv := range plan.Inverses {
 		final := i == len(plan.Inverses)-1
 		if final {

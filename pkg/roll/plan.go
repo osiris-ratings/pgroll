@@ -587,6 +587,7 @@ func classifyBlockedReason(err error) string {
 		return "target not found"
 	case strings.Contains(msg, "irreversible"),
 		strings.Contains(msg, "cannot be inverted"),
+		strings.Contains(msg, "cannot be started"),
 		strings.Contains(msg, "captured from DDL"),
 		strings.Contains(msg, "no operations"),
 		strings.Contains(msg, "not a clean train boundary"):

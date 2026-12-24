@@ -43,10 +43,8 @@ func (m *Roll) Validate(ctx context.Context, migration *migrations.Migration) er
 	if m.skipValidation {
 		return nil
 	}
-	if m.requireReversible {
-		if err := migration.ValidateReversibility(); err != nil {
-			return fmt.Errorf("migration '%s' is invalid: %w", migration.Name, err)
-		}
+	if err := m.validateStatic(migration); err != nil {
+		return err
 	}
 	lastSchema, err := m.readSchemaWithDeferred(ctx)
 	if err != nil {
@@ -65,9 +63,32 @@ func (m *Roll) Validate(ctx context.Context, migration *migrations.Migration) er
 	if err := migrations.ValidateDBPreconditions(ctx, migration.Preconditions, m.pgConn, m.schema); err != nil {
 		return fmt.Errorf("migration '%s' is invalid: %w", migration.Name, err)
 	}
+	return nil
+}
 
-	if err := validateVersionSchemaName(m.schema, migration.VersionSchemaName()); err != nil {
-		return err
+// validateStatic runs the part of Validate that needs nothing but the
+// migration itself.
+func (m *Roll) validateStatic(migration *migrations.Migration) error {
+	if m.requireReversible {
+		if err := migration.ValidateReversibility(); err != nil {
+			return fmt.Errorf("migration '%s' is invalid: %w", migration.Name, err)
+		}
+	}
+	return validateVersionSchemaName(m.schema, migration.VersionSchemaName())
+}
+
+// validateTarget refuses a migration the --target in effect does not select.
+func (m *Roll) validateTarget(migration *migrations.Migration) error {
+	if m.target == "" {
+		return nil
+	}
+	if len(migration.Targets) == 0 {
+		return fmt.Errorf("%w: migration %q must declare `targets` (--target %q is in effect)",
+			ErrTargetRequired, migration.Name, m.target)
+	}
+	if !slices.Contains(migration.Targets, m.target) {
+		return fmt.Errorf("%w: migration %q declares targets %v, which do not include %q",
+			ErrWrongTarget, migration.Name, migration.Targets, m.target)
 	}
 	return nil
 }
@@ -233,15 +254,8 @@ func (m *Roll) Start(ctx context.Context, migration *migrations.Migration, cfg *
 	// `--target app` on an etl-routed file applies it to the application
 	// database and exits 0 — the exact silent mis-routing the design exists to
 	// prevent.
-	if m.target != "" {
-		if len(migration.Targets) == 0 {
-			return fmt.Errorf("%w: migration %q must declare `targets` (--target %q is in effect)",
-				ErrTargetRequired, migration.Name, m.target)
-		}
-		if !slices.Contains(migration.Targets, m.target) {
-			return fmt.Errorf("%w: migration %q declares targets %v, which do not include %q",
-				ErrWrongTarget, migration.Name, migration.Targets, m.target)
-		}
+	if err := m.validateTarget(migration); err != nil {
+		return err
 	}
 
 	// A baseline folds in every migration named at or before it, so one

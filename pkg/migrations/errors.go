@@ -289,6 +289,19 @@ func (e VersionSchemaNameTooLongError) Error() string {
 	)
 }
 
+// InverseNotStartableError is returned when planning a revert finds that the
+// inverse it synthesized for a migration would be refused by Start.
+type InverseNotStartableError struct {
+	Name string // the migration being reverted
+	Err  error
+}
+
+func (e InverseNotStartableError) Error() string {
+	return fmt.Sprintf("the inverse of migration %q cannot be started: %s", e.Name, e.Err)
+}
+
+func (e InverseNotStartableError) Unwrap() error { return e.Err }
+
 type MultiColumnConstraintsNotSupportedError struct {
 	Table      string
 	Constraint string

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 	"github.com/oapi-codegen/nullable"
@@ -52,7 +53,8 @@ type Invertible interface {
 // rename followed by an alter of the renamed column).
 //
 // The inverse migration is named "revert_<name>", carries RevertOf, and no
-// version schema; callers (the revert orchestrator) assign one.
+// version schema; callers (the revert orchestrator) assign one, since the
+// name alone can be too long for one (see InverseVersionSchema).
 func (m *Migration) Invert(ctx context.Context, parent *schema.Schema) (*Migration, error) {
 	inverses, err := InvertSegment(ctx, []*Migration{m}, parent)
 	if err != nil {
@@ -144,6 +146,91 @@ func InvertSegment(ctx context.Context, migs []*Migration, base *schema.Schema) 
 	}
 
 	return inverses, nil
+}
+
+// InverseVersionSchema returns the version schema an inverse migration needs
+// so that `<schemaName>_<version schema>` fits a Postgres identifier, or ""
+// when the migration's own name already fits. The "revert_" prefix can push a
+// name that was legal on the original migration over the limit.
+//
+// A name that does not fit becomes its longest prefix that does, followed by
+// "_" and the hash MigrationScopeFor derives from the whole name: stable
+// across runs, and distinct for names that share the prefix.
+func InverseVersionSchema(schemaName, inverseName string) string {
+	budget := MaxIdentifierLength - len(schemaName) - len("_")
+	if len(inverseName) <= budget {
+		return ""
+	}
+
+	hash := MigrationScopeFor(inverseName)
+	stem := budget - len("_") - len(hash)
+	if stem <= 0 {
+		// No room for a readable part: whatever fits of the hash. With no
+		// room at all, no migration in this schema can have a version schema.
+		return hash[:max(0, min(budget, len(hash)))]
+	}
+	// Never cut a multi-byte character in half.
+	for !utf8.RuneStart(inverseName[stem]) {
+		stem--
+	}
+	return inverseName[:stem] + "_" + hash
+}
+
+// ValidateInverseTrain checks, without touching the database, that each
+// inverse will pass the validation its Start runs, so that a revert is
+// refused before its first inverse starts rather than part-way through.
+// current is the schema the train starts from.
+//
+// It replays the train the way the engine does for migrations whose Complete
+// is deferred. It stops, accepting the rest, after the first inverse with an
+// operation whose effects the in-memory schema does not fully record (an
+// index build, for one): from there the engine sees more than the replay
+// does, and a refusal could be wrong.
+func ValidateInverseTrain(ctx context.Context, train []*Migration, current *schema.Schema) error {
+	work, err := copySchema(current)
+	if err != nil {
+		return fmt.Errorf("unable to copy the current schema: %w", err)
+	}
+
+	for _, inv := range train {
+		scope := MigrationScopeFor(inv.Name)
+
+		// Validate can change the schema it is given.
+		validated, err := copySchema(work)
+		if err != nil {
+			return fmt.Errorf("unable to copy the virtual schema: %w", err)
+		}
+		validated.MigrationScope = scope
+		if err := inv.Validate(ctx, validated); err != nil {
+			return InverseNotStartableError{Name: inv.RevertOf, Err: err}
+		}
+
+		if !replayIsExact(inv) {
+			return nil
+		}
+		work.MigrationScope = scope
+		if err := inv.UpdateVirtualSchema(ctx, work); err != nil {
+			return InverseNotStartableError{Name: inv.RevertOf, Err: err}
+		}
+	}
+	return nil
+}
+
+// replayIsExact reports whether replaying the migration's Start in memory
+// leaves the same schema the engine reads back after running it.
+func replayIsExact(m *Migration) bool {
+	for _, op := range m.Operations {
+		switch v := op.(type) {
+		case *OpDropColumn, *OpDropTable, *OpDropIndex, *OpRenameColumn, *OpRenameTable:
+		case *OpRawSQL:
+			if !v.OnComplete {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // replayStart virtually applies an operation's Start to the work schema,
